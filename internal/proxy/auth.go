@@ -21,12 +21,14 @@ import (
 const (
 	defaultJWKSMinRefreshWait = 1 * time.Minute
 	defaultJWKSCacheTTL       = 30 * time.Minute
+	defaultJWKSFetchTimeout   = 5 * time.Second
 )
 
 var (
-	ErrMissingToken      = errors.New("missing bearer token")
-	ErrInvalidToken      = errors.New("invalid bearer token")
-	ErrInsufficientScope = errors.New("insufficient scope")
+	ErrMissingToken           = errors.New("missing bearer token")
+	ErrInvalidToken           = errors.New("invalid bearer token")
+	ErrInsufficientScope      = errors.New("insufficient scope")
+	ErrKeyProviderUnavailable = errors.New("identity key provider unavailable")
 )
 
 type Claims struct {
@@ -53,9 +55,10 @@ func NewAuthenticator(config Config) *Authenticator {
 		required: config.RequiredScope,
 		keyProvider: &jwksProvider{
 			url:            config.JWKSURL,
-			client:         &http.Client{Timeout: 5 * time.Second},
+			client:         &http.Client{Timeout: defaultJWKSFetchTimeout},
 			minRefreshWait: defaultJWKSMinRefreshWait,
 			cacheTTL:       defaultJWKSCacheTTL,
+			fetchTimeout:   defaultJWKSFetchTimeout,
 		},
 	}
 }
@@ -91,7 +94,10 @@ func (a *Authenticator) Authenticate(ctx context.Context, tokenString string) (*
 		jwt.WithExpirationRequired(),
 	)
 	if err != nil || !token.Valid {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidToken, err)
+		if errors.Is(err, ErrKeyProviderUnavailable) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 	if a.required != "" && !hasScope(claims, a.required) {
 		return nil, ErrInsufficientScope
@@ -122,6 +128,7 @@ type jwksProvider struct {
 	lastRefresh    time.Time
 	minRefreshWait time.Duration
 	cacheTTL       time.Duration
+	fetchTimeout   time.Duration
 }
 
 type jwksDocument struct {
@@ -132,6 +139,7 @@ type jwk struct {
 	Kid string   `json:"kid"`
 	Kty string   `json:"kty"`
 	Use string   `json:"use"`
+	Alg string   `json:"alg"`
 	N   string   `json:"n"`
 	E   string   `json:"e"`
 	X5c []string `json:"x5c"`
@@ -148,6 +156,10 @@ func (p *jwksProvider) Key(ctx context.Context, keyID string) (any, error) {
 	}
 
 	if err := p.refresh(ctx); err != nil {
+		// Serve the cached key during transient JWKS outages rather than dropping valid traffic.
+		if key != nil {
+			return key, nil
+		}
 		return nil, err
 	}
 
@@ -162,7 +174,10 @@ func (p *jwksProvider) Key(ctx context.Context, keyID string) (any, error) {
 
 func (p *jwksProvider) refresh(ctx context.Context) error {
 	if p.url == "" {
-		return errors.New("AUTH0_JWKS_URL is required")
+		return fmt.Errorf("%w: AUTH0_JWKS_URL is required", ErrKeyProviderUnavailable)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrKeyProviderUnavailable, err)
 	}
 
 	p.refreshMu.Lock()
@@ -176,28 +191,36 @@ func (p *jwksProvider) refresh(ctx context.Context) error {
 		return nil
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url, nil)
+	// Detach from the caller's request cancellation so one disconnecting client does not abort the shared refresh.
+	timeout := p.fetchTimeout
+	if timeout <= 0 {
+		timeout = defaultJWKSFetchTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	request, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, p.url, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrKeyProviderUnavailable, err)
 	}
 	response, err := p.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("fetch JWKS: %w", err)
+		return fmt.Errorf("%w: fetch JWKS: %w", ErrKeyProviderUnavailable, err)
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("fetch JWKS: unexpected status %s", response.Status)
+		return fmt.Errorf("%w: fetch JWKS: unexpected status %s", ErrKeyProviderUnavailable, response.Status)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
-		return fmt.Errorf("read JWKS: %w", err)
+		return fmt.Errorf("%w: read JWKS: %w", ErrKeyProviderUnavailable, err)
 	}
 
 	var document jwksDocument
 	if err := json.Unmarshal(body, &document); err != nil {
-		return fmt.Errorf("decode JWKS: %w", err)
+		return fmt.Errorf("%w: decode JWKS: %w", ErrKeyProviderUnavailable, err)
 	}
 
 	keys := make(map[string]*rsa.PublicKey, len(document.Keys))
@@ -206,7 +229,9 @@ func (p *jwksProvider) refresh(ctx context.Context) error {
 		if err := json.Unmarshal(raw, &item); err != nil {
 			continue
 		}
-		if item.Kid == "" || item.Kty != "RSA" || (item.Use != "" && item.Use != "sig") {
+		if item.Kid == "" || item.Kty != "RSA" ||
+			(item.Use != "" && item.Use != "sig") ||
+			(item.Alg != "" && item.Alg != jwt.SigningMethodRS256.Alg()) {
 			continue
 		}
 		key, err := parseRSAKey(item)
@@ -217,7 +242,7 @@ func (p *jwksProvider) refresh(ctx context.Context) error {
 	}
 
 	if len(keys) == 0 {
-		return errors.New("JWKS contained no usable RSA signing keys")
+		return fmt.Errorf("%w: JWKS contained no usable RSA signing keys", ErrKeyProviderUnavailable)
 	}
 
 	p.mu.Lock()
@@ -263,7 +288,7 @@ func parseRSAKey(item jwk) (*rsa.PublicKey, error) {
 	for _, b := range e {
 		exponent = exponent<<8 | int(b)
 	}
-	if exponent == 0 {
+	if exponent < 3 || exponent%2 == 0 {
 		return nil, errors.New("invalid RSA exponent")
 	}
 	return &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: exponent}, nil

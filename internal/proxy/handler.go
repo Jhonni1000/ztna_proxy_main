@@ -1,24 +1,50 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
 	"strings"
+	"time"
 )
+
+type claimsContextKey struct{}
 
 func NewHandler(config Config, authenticator *Authenticator, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 10 * time.Second
+
 	proxy := &httputil.ReverseProxy{
+		Transport: transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(config.UpstreamURL)
+			// Strip untrusted client forwarding headers before SetXForwarded populates them.
+			pr.Out.Header.Del("X-Forwarded-For")
+			pr.Out.Header.Del("X-Forwarded-Host")
+			pr.Out.Header.Del("X-Forwarded-Proto")
 			pr.SetXForwarded()
-			// Never forward raw client credentials to the upstream backend.
+			// Never forward raw client credentials or client-spoofed ZTNA identity headers upstream.
 			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del("X-ZTNA-Subject")
+			pr.Out.Header.Del("X-ZTNA-Scope")
+			pr.Out.Header.Del("X-ZTNA-Permissions")
+			if claims, ok := pr.In.Context().Value(claimsContextKey{}).(*Claims); ok && claims != nil {
+				if claims.Subject != "" {
+					pr.Out.Header.Set("X-ZTNA-Subject", claims.Subject)
+				}
+				if claims.Scope != "" {
+					pr.Out.Header.Set("X-ZTNA-Scope", claims.Scope)
+				}
+				if len(claims.Permissions) > 0 {
+					pr.Out.Header.Set("X-ZTNA-Permissions", strings.Join(claims.Permissions, " "))
+				}
+			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			logger.Error("upstream proxy error",
@@ -37,13 +63,20 @@ func NewHandler(config Config, authenticator *Authenticator, logger *slog.Logger
 		claims, err := authenticator.Authenticate(request.Context(), token)
 		if err != nil {
 			status := http.StatusUnauthorized
-			if errors.Is(err, ErrInsufficientScope) {
+			switch {
+			case errors.Is(err, ErrKeyProviderUnavailable):
+				status = http.StatusServiceUnavailable
+			case errors.Is(err, ErrInsufficientScope):
 				status = http.StatusForbidden
-			} else {
+			default:
 				writer.Header().Set("WWW-Authenticate", `Bearer realm="ztna-proxy"`)
 			}
 
-			logger.Warn("request denied",
+			logFn := logger.Warn
+			if status == http.StatusServiceUnavailable {
+				logFn = logger.Error
+			}
+			logFn("request denied",
 				"method", request.Method,
 				"path", request.URL.Path,
 				"remote_addr", request.RemoteAddr,
@@ -62,16 +95,8 @@ func NewHandler(config Config, authenticator *Authenticator, logger *slog.Logger
 			"subject", claims.Subject,
 		)
 
-		// Clone request headers safely and inject verified identity for the backend.
-		outReq := request.Clone(request.Context())
-		outReq.Header.Del("X-ZTNA-Subject")
-		outReq.Header.Del("X-ZTNA-Scope")
-		outReq.Header.Set("X-ZTNA-Subject", claims.Subject)
-		if claims.Scope != "" {
-			outReq.Header.Set("X-ZTNA-Scope", claims.Scope)
-		}
-
-		proxy.ServeHTTP(writer, outReq)
+		ctx := context.WithValue(request.Context(), claimsContextKey{}, claims)
+		proxy.ServeHTTP(writer, request.WithContext(ctx))
 	})
 }
 

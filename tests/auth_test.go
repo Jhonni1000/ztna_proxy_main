@@ -31,8 +31,17 @@ func TestAuthenticate(t *testing.T) {
 		wantErr error
 	}{
 		{name: "valid token", token: true, modify: func(c *proxy.Claims) { c.Scope = "backend:read" }},
+		{name: "valid permissions claim", token: true, modify: func(c *proxy.Claims) { c.Permissions = []string{"backend:read"} }},
 		{name: "missing scope", wantErr: proxy.ErrInsufficientScope},
 		{name: "missing token", wantErr: proxy.ErrMissingToken},
+		{name: "wrong issuer", modify: func(c *proxy.Claims) {
+			c.Scope = "backend:read"
+			c.Issuer = "https://other.example/"
+		}, wantErr: proxy.ErrInvalidToken},
+		{name: "wrong audience", modify: func(c *proxy.Claims) {
+			c.Scope = "backend:read"
+			c.Audience = jwt.ClaimStrings{"other-api"}
+		}, wantErr: proxy.ErrInvalidToken},
 		{name: "expired token", modify: func(c *proxy.Claims) {
 			c.Scope = "backend:read"
 			c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Minute))

@@ -1,0 +1,6 @@
+.git
+.github
+*.pdf
+README.md
+tests
+**/*_test.go
