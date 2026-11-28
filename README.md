@@ -38,11 +38,11 @@ publishing it.
 
 Add these repository secrets before enabling publishing:
 
-- `DOCKERHUB_USERNAME`: Docker Hub username
-- `DOCKERHUB_TOKEN`: Docker Hub access token with push permission
+- `DOCKER_USERNAME`: Docker Hub username
+- `DOCKER_ACCESS_TOKEN`: Docker Hub access token with push permission
 
 The published image is:
 
 ```text
-DOCKERHUB_USERNAME/ztna-proxy:latest
+DOCKER_USERNAME/ztna-proxy:latest
 ```
